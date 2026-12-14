@@ -8,7 +8,7 @@ from sklearn.metrics import adjusted_rand_score, silhouette_score
 from sklearn.metrics.pairwise import cosine_similarity
 
 # =====================================================================
-# 1. PAGE CONFIGURATION & CUSTOM STYLING
+# 1. PAGE CONFIGURATION & THEME-ADAPTIVE STYLING
 # =====================================================================
 st.set_page_config(
     page_title="Student Feedback Topic Discovery",
@@ -22,20 +22,10 @@ st.markdown(
     <style>
         .block-container { padding-top: 2rem; padding-bottom: 2rem; }
         div[data-testid="stMetric"] {
-            background-color: #f8f9fb;
-            border: 1px solid #e6e9ef;
+            background-color: var(--secondary-background-color);
+            border: 1px solid rgba(128, 128, 128, 0.25);
             padding: 1rem;
             border-radius: 0.6rem;
-        }
-        .theme-badge {
-            display: inline-block;
-            padding: 0.25rem 0.65rem;
-            font-size: 0.85rem;
-            font-weight: 600;
-            border-radius: 999px;
-            background-color: #eef2ff;
-            color: #3730a3;
-            margin-bottom: 0.5rem;
         }
     </style>
     """,
