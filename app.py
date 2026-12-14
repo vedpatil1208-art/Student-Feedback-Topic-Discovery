@@ -2,23 +2,53 @@ import re
 import numpy as np
 import pandas as pd
 import streamlit as st
-from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.cluster import KMeans
-from sklearn.metrics import silhouette_score, adjusted_rand_score
+from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
+from sklearn.metrics import adjusted_rand_score, silhouette_score
 from sklearn.metrics.pairwise import cosine_similarity
 
-# --- Page Configuration ---
+# =====================================================================
+# 1. PAGE CONFIGURATION & CUSTOM STYLING
+# =====================================================================
 st.set_page_config(
     page_title="Student Feedback Topic Discovery",
     page_icon="🎓",
-    layout="wide"
+    layout="wide",
+    initial_sidebar_state="expanded",
 )
 
-# --- Domain Stopwords & Sample Data ---
-DOMAIN_STOPWORDS = [
+st.markdown(
+    """
+    <style>
+        .block-container { padding-top: 2rem; padding-bottom: 2rem; }
+        div[data-testid="stMetric"] {
+            background-color: #f8f9fb;
+            border: 1px solid #e6e9ef;
+            padding: 1rem;
+            border-radius: 0.6rem;
+        }
+        .theme-badge {
+            display: inline-block;
+            padding: 0.25rem 0.65rem;
+            font-size: 0.85rem;
+            font-weight: 600;
+            border-radius: 999px;
+            background-color: #eef2ff;
+            color: #3730a3;
+            margin-bottom: 0.5rem;
+        }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+# =====================================================================
+# 2. CONSTANTS & BUILT-IN SAMPLE DATASET
+# =====================================================================
+DOMAIN_STOPWORDS = {
     "university", "college", "semester", "student", "students",
     "please", "need", "needs", "really", "very", "also", "get", "make"
-]
+}
 
 SAMPLE_COMMENTS = [
     "Professor explains algorithms clearly and uses great real-world examples in lectures.",
@@ -48,157 +78,279 @@ SAMPLE_COMMENTS = [
     "Timetable changes are announced too late on Sunday night before classes start.",
     "The lecturer teaches well, but the lab computers crash during every coding session.",
     "Canteen food is decent, however the hostel Wi-Fi is completely unusable at night.",
-    "Morning timetable is packed tightly, and the projector in lecture hall 4 is blurry."
+    "Morning timetable is packed tightly, and the projector in lecture hall 4 is blurry.",
 ]
 
-# --- Helper Functions ---
+# =====================================================================
+# 3. TEXT PROCESSING & ML PIPELINE FUNCTIONS
+# =====================================================================
 def anonymize_text(text: str) -> str:
     """Redacts emails, phone numbers, and student roll/ID patterns."""
-    text = re.sub(r'\b[\w.-]+@[\w.-]+\.\w+\b', '[EMAIL_REDACTED]', text)
-    text = re.sub(r'\b\d{10}\b', '[PHONE_REDACTED]', text)
-    text = re.sub(r'\b(20\d{2}[A-Z]{2,4}\d{3,5}|ID[-_]?\d+)\b', '[ID_REDACTED]', text, flags=re.IGNORECASE)
+    text = re.sub(r"\b[\w.-]+@[\w.-]+\.\w+\b", "[EMAIL_REDACTED]", text)
+    text = re.sub(r"\b\d{10}\b", "[PHONE_REDACTED]", text)
+    text = re.sub(
+        r"\b(20\d{2}[A-Z]{2,4}\d{3,5}|ID[-_]?\d+)\b",
+        "[ID_REDACTED]",
+        text,
+        flags=re.IGNORECASE,
+    )
     return text
 
-def split_multi_topic_clauses(comments: list[str]) -> list[str]:
-    """Splits compound feedback containing contrastive conjunctions into single-topic clauses."""
-    clauses = []
-    for comment in comments:
-        cleaned = anonymize_text(comment.strip())
-        parts = re.split(r'\b(?:but|however|though|while)\b|;', cleaned, flags=re.IGNORECASE)
-        for part in parts:
-            part = part.strip(" .,!")
-            if len(part.split()) >= 4:
-                clauses.append(part)
-    return clauses
 
-def infer_theme_name(top_terms: list[str]) -> str:
-    """Maps top cluster keywords to human-readable university department themes."""
-    term_str = " ".join(top_terms).lower()
-    if any(k in term_str for k in ["lecture", "professor", "lecturer", "teaching", "slides", "class"]):
-        return "Teaching & Pedagogy"
-    if any(k in term_str for k in ["lab", "computers", "equipment", "oscilloscopes", "systems", "hardware"]):
-        return "Laboratory Infrastructure"
-    if any(k in term_str for k in ["hostel", "rooms", "curfew", "laundry", "water", "wi"]):
-        return "Hostel & Accommodation"
-    if any(k in term_str for k in ["canteen", "food", "lunch", "cafeteria", "hygiene", "breakfast"]):
-        return "Canteen & Dining"
-    if any(k in term_str for k in ["timetable", "slots", "exam", "morning", "gaps", "schedule"]):
-        return "Timetable & Scheduling"
-    return f"Theme ({', '.join(top_terms[:2]).title()})"
+def prepare_corpus(comments: list[str], split_multi_topic: bool) -> list[str]:
+    """Anonymizes comments and optionally splits compound multi-topic sentences."""
+    processed = []
+    for raw in comments:
+        cleaned = anonymize_text(raw.strip())
+        if split_multi_topic:
+            clauses = re.split(r"\b(?:but|however|though|while)\b|;", cleaned, flags=re.IGNORECASE)
+            for clause in clauses:
+                clause = clause.strip(" .,!")
+                if len(clause.split()) >= 4:
+                    processed.append(clause)
+        else:
+            if len(cleaned.split()) >= 3:
+                processed.append(cleaned)
+    return processed
 
-# --- Main App UI ---
+
+def infer_theme_label(top_terms: list[str]) -> str:
+    """Maps cluster top keywords to human-interpretable administrative categories."""
+    joined = " ".join(top_terms).lower()
+    mapping = [
+        (["lecture", "professor", "lecturer", "teaching", "slides", "class"], "Teaching & Pedagogy"),
+        (["lab", "computers", "equipment", "oscilloscopes", "systems", "hardware"], "Laboratory Infrastructure"),
+        (["hostel", "rooms", "curfew", "laundry", "water", "wi"], "Hostel & Accommodation"),
+        (["canteen", "food", "lunch", "cafeteria", "hygiene", "breakfast"], "Canteen & Dining"),
+        (["timetable", "slots", "exam", "morning", "gaps", "schedule"], "Timetable & Scheduling"),
+    ]
+    for keywords, label in mapping:
+        if any(k in joined for k in keywords):
+            return label
+    return f"General Theme ({', '.join(top_terms[:2]).title()})"
+
+
+@st.cache_data(show_spinner=False)
+def run_topic_clustering(texts: list[str], k: int, min_cluster_size: int):
+    """Vectorizes text with L2-normalized TF-IDF and clusters using K-Means++."""
+    stopwords = list(ENGLISH_STOP_WORDS.union(DOMAIN_STOPWORDS))
+    vectorizer = TfidfVectorizer(
+        stop_words=stopwords,
+        ngram_range=(1, 2),
+        max_df=0.85,
+        min_df=1,
+        norm="l2",
+    )
+    X = vectorizer.fit_transform(texts)
+    feature_names = np.array(vectorizer.get_feature_names_out())
+
+    # Primary clustering & stability verification across seeds
+    model_primary = KMeans(n_clusters=k, init="k-means++", n_init=10, random_state=42)
+    labels_primary = model_primary.fit_predict(X)
+
+    model_check = KMeans(n_clusters=k, init="k-means++", n_init=10, random_state=99)
+    labels_check = model_check.fit_predict(X)
+
+    sil_score = silhouette_score(X, labels_primary, metric="cosine")
+    ari_score = adjusted_rand_score(labels_primary, labels_check)
+
+    centroids = model_primary.cluster_centers_
+    summary_records = []
+    cluster_map = {}
+
+    for cid in range(k):
+        idx = np.where(labels_primary == cid)[0]
+        count = len(idx)
+
+        top_idx = centroids[cid].argsort()[::-1][:5]
+        top_words = feature_names[top_idx].tolist()
+        theme_name = infer_theme_label(top_words)
+
+        # Ensure unique theme labels if two clusters map to the same category
+        if theme_name in cluster_map:
+            theme_name = f"{theme_name} #{cid + 1}"
+
+        if count < min_cluster_size:
+            sample_quote = f"[Suppressed: Fewer than {min_cluster_size} comments]"
+            cluster_map[theme_name] = []
+        else:
+            sims = cosine_similarity(X[idx], centroids[cid].reshape(1, -1)).ravel()
+            best_doc_idx = idx[np.argmax(sims)]
+            sample_quote = texts[best_doc_idx]
+            cluster_map[theme_name] = [texts[i] for i in idx]
+
+        summary_records.append(
+            {
+                "Theme Name": theme_name,
+                "Top Keywords": ", ".join(top_words),
+                "Comments": count,
+                "Share (%)": round((count / len(texts)) * 100, 1),
+                "Representative Comment": sample_quote,
+            }
+        )
+
+    summary_df = pd.DataFrame(summary_records).sort_values(by="Comments", ascending=False)
+    return summary_df, cluster_map, sil_score, ari_score, X.shape[1]
+
+
+# =====================================================================
+# 4. SIDEBAR CONTROLS
+# =====================================================================
+with st.sidebar:
+    st.header("🎛️ Configuration")
+
+    uploaded_file = st.file_uploader(
+        "Upload Student Feedback (CSV)",
+        type=["csv"],
+        help="CSV file must include a column named 'comment'.",
+    )
+
+    st.divider()
+    st.subheader("Clustering Parameters")
+    num_clusters = st.slider("Number of Themes (K)", min_value=2, max_value=8, value=5)
+    split_clauses = st.toggle(
+        "Split multi-topic comments",
+        value=True,
+        help="Splits compound feedback (e.g., 'Good teaching, but poor Wi-Fi') into separate clauses.",
+    )
+
+    st.divider()
+    st.subheader("Privacy & Governance")
+    min_cluster_size = st.number_input(
+        "Anonymity Threshold (Min size)",
+        min_value=1,
+        max_value=10,
+        value=3,
+        help="Clusters smaller than this threshold suppress quotes to prevent student identification.",
+    )
+
+# =====================================================================
+# 5. MAIN DASHBOARD LAYOUT
+# =====================================================================
 st.title("🎓 Student Feedback Topic Discovery")
-st.markdown(
-    "Unsupervised **TF-IDF + K-Means Text Clustering** for discovering key administrative themes "
-    "(Teaching, Labs, Hostel, Canteen, Timetable) from open-text student feedback."
-)
+st.caption("Unsupervised TF-IDF & K-Means Text Clustering for University Administration")
 
-# Sidebar Controls
-st.sidebar.header("⚙️ Model & Privacy Controls")
-num_clusters = st.sidebar.slider("Number of Topics (K)", min_value=2, max_value=8, value=5)
-split_clauses = st.sidebar.checkbox("Split multi-topic comments", value=True, help="Separates compound sentences like 'Good teaching, but bad Wi-Fi'")
-min_cluster_size = st.sidebar.number_input("Anonymity Threshold (Min comments per theme)", min_value=1, max_value=10, value=3)
-
-st.sidebar.markdown("---")
-st.sidebar.subheader("📂 Data Source")
-uploaded_file = st.sidebar.file_uploader("Upload Feedback CSV (must have a 'comment' column)", type=["csv"])
-
-# Load Data
+# Load & validate input data
 if uploaded_file is not None:
-    df_raw = pd.read_csv(uploaded_file)
-    if "comment" not in df_raw.columns:
-        st.error("Uploaded CSV must contain a column named `comment`.")
+    df_input = pd.read_csv(uploaded_file)
+    if "comment" not in df_input.columns:
+        st.error("Invalid CSV format: Please ensure your file has a column named `comment`.")
         st.stop()
-    raw_comments = df_raw["comment"].dropna().astype(str).tolist()
-    st.success(f"Loaded {len(raw_comments)} comments from uploaded CSV.")
+    raw_comments = df_input["comment"].dropna().astype(str).tolist()
+    data_badge = f"Uploaded Dataset ({len(raw_comments)} comments)"
 else:
     raw_comments = SAMPLE_COMMENTS
-    st.info(f"Using built-in sample dataset ({len(raw_comments)} realistic university feedback comments). Upload a CSV in the sidebar to test your own data.")
+    data_badge = f"Sample University Dataset ({len(raw_comments)} comments)"
 
-# Step 1: Preprocessing & Clause Splitting
-if split_clauses:
-    processed_texts = split_multi_topic_clauses(raw_comments)
-else:
-    processed_texts = [anonymize_text(c) for c in raw_comments if len(c.split()) >= 3]
+processed_texts = prepare_corpus(raw_comments, split_clauses)
 
 if len(processed_texts) <= num_clusters:
-    st.warning("Not enough feedback items for the selected number of clusters. Reduce K or add more comments.")
+    st.warning("Not enough feedback entries for the selected number of themes. Lower K or add more feedback.")
     st.stop()
 
-# Step 2: TF-IDF Vectorization (L2 Normalized)
-from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS
-combined_stopwords = list(ENGLISH_STOP_WORDS.union(DOMAIN_STOPWORDS))
-
-vectorizer = TfidfVectorizer(
-    stop_words=combined_stopwords,
-    ngram_range=(1, 2),
-    max_df=0.85,
-    min_df=1,
-    norm="l2"
+summary_df, cluster_map, sil_score, ari_score, vocab_size = run_topic_clustering(
+    processed_texts, num_clusters, min_cluster_size
 )
-X = vectorizer.fit_transform(processed_texts)
-feature_names = np.array(vectorizer.get_feature_names_out())
 
-# Step 3: K-Means Clustering & Stability Check
-kmeans_primary = KMeans(n_clusters=num_clusters, init="k-means++", n_init=10, random_state=42)
-labels_primary = kmeans_primary.fit_predict(X)
+# Top KPI Cards
+kpi1, kpi2, kpi3, kpi4 = st.columns(4)
+kpi1.metric("Raw Submissions", len(raw_comments))
+kpi2.metric("Analyzed Clauses", len(processed_texts))
+kpi3.metric("Cosine Silhouette", f"{sil_score:.3f}", help="Measures cluster cohesion and separation (-1 to 1).")
+kpi4.metric("Seed Stability (ARI)", f"{ari_score:.3f}", help="Agreement across different random initializations (0 to 1).")
 
-kmeans_check = KMeans(n_clusters=num_clusters, init="k-means++", n_init=10, random_state=99)
-labels_check = kmeans_check.fit_predict(X)
+st.markdown("")
 
-sil_score = silhouette_score(X, labels_primary, metric="cosine")
-ari_score = adjusted_rand_score(labels_primary, labels_check)
+# Organized Navigation Tabs (Keeps raw comments tucked away cleanly)
+tab_overview, tab_themes, tab_pipeline = st.tabs(
+    ["📊 Executive Summary", "🗂️ Theme Explorer", "⚙️ Pipeline & Methodology"]
+)
 
-# --- Evaluation Metrics Row ---
-st.subheader("📊 Model Evaluation & Stability Metrics")
-col1, col2, col3, col4 = st.columns(4)
-col1.metric("Raw Comments", len(raw_comments))
-col2.metric("Analyzed Clauses", len(processed_texts))
-col3.metric("Cosine Silhouette Score", f"{sil_score:.3f}")
-col4.metric("Seed Stability (ARI)", f"{ari_score:.3f}")
+# --- TAB 1: EXECUTIVE SUMMARY ---
+with tab_overview:
+    col_chart, col_info = st.columns([2, 1])
 
-# --- Departmental Summary Table ---
-st.subheader("📋 Departmental Theme Summary Report")
-summary_rows = []
-centroids = kmeans_primary.cluster_centers_
+    with col_chart:
+        st.subheader("Feedback Volume by Discovered Theme")
+        chart_df = summary_df.set_index("Theme Name")[["Comments"]]
+        st.bar_chart(chart_df, color="#4f46e5", height=280)
 
-for cluster_id in range(num_clusters):
-    cluster_indices = np.where(labels_primary == cluster_id)[0]
-    count = len(cluster_indices)
+    with col_info:
+        st.subheader("Dataset & Governance")
+        st.info(f"**Active Source:** {data_badge}")
+        st.markdown(
+            f"""
+            - **Vocabulary Size:** {vocab_size} unique n-grams
+            - **PII Redaction:** Active (Emails, Phones, Roll IDs)
+            - **Anonymity Floor:** Minimum `{min_cluster_size}` comments per theme
+            """
+        )
 
-    # Top 5 TF-IDF keywords for the cluster centroid
-    top_term_indices = centroids[cluster_id].argsort()[::-1][:5]
-    top_words = feature_names[top_term_indices].tolist()
-    theme_name = infer_theme_name(top_words)
+    st.subheader("Departmental Summary Table")
+    st.dataframe(summary_df, use_container_width=True, hide_index=True)
 
-    # Privacy Guardrail: Suppress sample quotes for tiny clusters
-    if count < min_cluster_size:
-        sample_quote = f"[Suppressed: Cluster size ({count}) below anonymity threshold ({min_cluster_size})]"
-    else:
-        cluster_vectors = X[cluster_indices]
-        sims = cosine_similarity(cluster_vectors, centroids[cluster_id].reshape(1, -1)).ravel()
-        best_idx = cluster_indices[np.argmax(sims)]
-        sample_quote = f'"{processed_texts[best_idx]}"'
+    csv_export = summary_df.to_csv(index=False).encode("utf-8")
+    st.download_button(
+        label="⬇️ Download Summary Report (CSV)",
+        data=csv_export,
+        file_name="student_feedback_themes.csv",
+        mime="text/csv",
+    )
 
-    summary_rows.append({
-        "Theme Name": theme_name,
-        "Top Words (TF-IDF)": ", ".join(top_words),
-        "Comment Count": count,
-        "Share (%)": round((count / len(processed_texts)) * 100, 1),
-        "Representative Comment": sample_quote
-    })
+# --- TAB 2: THEME EXPLORER (Clean Expanders, No Text Clutter) ---
+with tab_themes:
+    st.subheader("Inspect Discovered Themes")
+    st.markdown("Click on any theme below to expand its anonymized student comments.")
 
-summary_df = pd.DataFrame(summary_rows).sort_values(by="Comment Count", ascending=False)
-st.dataframe(summary_df, use_container_width=True, hide_index=True)
+    for _, row in summary_df.iterrows():
+        theme = row["Theme Name"]
+        count = row["Comments"]
+        share = row["Share (%)"]
+        keywords = row["Top Keywords"]
 
-# --- Interactive Cluster Explorer ---
-st.subheader("🔍 Inspect Individual Theme Comments")
-selected_theme = st.selectbox("Select a discovered theme to view anonymized feedback:", summary_df["Theme Name"].tolist())
-selected_row_idx = summary_df[summary_df["Theme Name"] == selected_theme].index[0]
-cluster_items = [processed_texts[i] for i in np.where(labels_primary == selected_row_idx)[0]]
+        with st.expander(f"{theme}  —  {count} comments ({share}%)", expanded=False):
+            st.markdown(f"**Top TF-IDF Terms:** `{keywords}`")
+            st.markdown(f"**Most Representative Quote:** *{row['Representative Comment']}*")
+            st.divider()
 
-if len(cluster_items) < min_cluster_size:
-    st.warning("Individual comments hidden to protect student anonymity.")
-else:
-    for item in cluster_items:
-        st.markdown(f"- {item}")
+            items = cluster_map.get(theme, [])
+            if not items:
+                st.warning(f"Comments hidden because cluster size is below the anonymity threshold ({min_cluster_size}).")
+            else:
+                for idx, comment_text in enumerate(items, start=1):
+                    st.markdown(f"{idx}. {comment_text}")
+
+# --- TAB 3: PIPELINE & METHODOLOGY ---
+with tab_pipeline:
+    st.subheader("How Raw Text Becomes Actionable Themes")
+    step1, step2, step3 = st.columns(3)
+
+    with step1:
+        st.markdown("#### 1. Privacy & Clause Splitting")
+        st.write(
+            "Personally identifiable details (emails, phone numbers, roll numbers) are masked via regex. "
+            "Compound sentences joined by *'but'* or *'however'* are split so mixed feedback routes to each relevant department."
+        )
+
+    with step2:
+        st.markdown("#### 2. L2-Normalized TF-IDF")
+        st.write(
+            "Common English words and generic campus terms (*'university'*, *'semester'*) are removed. "
+            "Unigrams and bigrams are weighted by rarity and normalized to unit length."
+        )
+
+    with step3:
+        st.markdown("#### 3. Spherical K-Means")
+        st.write(
+            "Grouping L2-normalized vectors with Euclidean distance optimizes cosine similarity, "
+            "allowing short and long student comments on the same issue to group together cleanly."
+        )
+
+    with st.expander("Preview Sample Before vs. After Preprocessing"):
+        preview_df = pd.DataFrame(
+            {
+                "Original Comment": raw_comments[:5],
+                "Anonymized Output": [anonymize_text(c) for c in raw_comments[:5]],
+            }
+        )
+        st.table(preview_df)
